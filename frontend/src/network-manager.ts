@@ -16,28 +16,16 @@
 // is rendered into BOTH targets at once so crossing the breakpoint is a pure
 // show/hide, and no selection ever opens the dialog on a wide viewport.
 //
-// The 位置 column resolves the remote IP by calling the third-party GEO API
-// (https://api.090227.xyz/api/ipsb) DIRECTLY from the browser. That endpoint
-// reflects the request Origin (so it is CORS-readable from the page) and the
-// page CSP explicitly allows this one origin in `connect-src`. The browser must
-// NOT set a User-Agent — it is a forbidden header — and does not need to: the
-// browser's own UA already passes the provider's filter (the opposite of the
-// Worker path, which must send a browser-like UA explicitly). If the direct
-// call fails (network error, non-2xx, non-JSON, or a payload with no usable geo
-// field) we retry the SAME IP once against our own same-origin `GET /api/geo`
-// (the Worker proxy, kept as a fallback); only when BOTH fail is the failure
-// state shown. Lookups are de-duplicated, cached in a Map, capped per render
-// (40 unique IPs) and rate-limited to a small concurrency so a process with
-// hundreds of peers cannot stampede either the provider or the Worker.
+// The 位置 column intentionally performs NO geolocation lookup: remote IPs
+// are never sent to any third-party service. Public addresses render as
+// '--', private/reserved addresses are labelled locally.
 //
 // This class is intentionally isomorphic to ProcessManager: same connect /
 // reset / reconnect / render lifecycle so the two auxiliary channels behave
 // identically from the user's point of view.
 
-// Literal-IP classification is shared verbatim with the Worker so the frontend
-// decision "may this address be sent to the third-party provider?" is never
-// weaker than the server's. Re-exported so the parity test can exercise the
-// exact classifier the runtime uses.
+// Literal-IP classification is shared verbatim with the Worker. Re-exported
+// so tests can exercise the exact classifier the runtime uses.
 import { classifyIp } from '../../src/shared/ip-classify.ts';
 
 export { classifyIp };
@@ -101,7 +89,7 @@ interface NetworkSnapshot {
   errorMessage: string | null;
 }
 
-/** Decoded `GET /api/geo` payload. */
+/** Location result. Geolocation lookups are disabled; always unresolved. */
 export interface GeoResult {
   resolved: boolean;
   reason?: string;
@@ -254,159 +242,6 @@ function firstNonEmpty(values: ReadonlyArray<unknown>): string | undefined {
     if (text !== undefined) return text;
   }
   return undefined;
-}
-
-function parseGeoResult(value: unknown): GeoResult | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const raw = value as Record<string, unknown>;
-  if (raw.resolved !== true) return { resolved: false, reason: nonEmptyString(raw.reason) };
-  return {
-    resolved: true,
-    country: nonEmptyString(raw.country),
-    country_code: nonEmptyString(raw.country_code),
-    region: nonEmptyString(raw.region),
-    city: nonEmptyString(raw.city),
-    isp: nonEmptyString(raw.isp),
-    organization: nonEmptyString(raw.organization),
-    asn_organization: nonEmptyString(raw.asn_organization),
-    asn: typeof raw.asn === 'number' && Number.isInteger(raw.asn) ? raw.asn : undefined,
-  };
-}
-
-/** Upstream geolocation endpoint, called directly from the browser. */
-export const GEO_DIRECT_ENDPOINT = 'https://api.090227.xyz/api/ipsb';
-/** Same-origin Worker proxy, used only as a fallback. */
-export const GEO_SAME_ORIGIN_ENDPOINT = '/api/geo';
-
-// Field bounds mirror `src/backend/geo-service.ts` so the direct (raw) and the
-// same-origin (normalized) shapes normalize identically.
-const GEO_FIELD_MAX_LENGTH = 128;
-
-function boundedGeoField(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (trimmed === '' || trimmed.length > GEO_FIELD_MAX_LENGTH) return undefined;
-  return trimmed;
-}
-
-function boundedGeoAsn(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value;
-  if (typeof value === 'string' && /^\d{1,10}$/.test(value)) return Number(value);
-  return undefined;
-}
-
-/**
- * Normalizes one RAW provider payload (the shape `https://api.090227.xyz/api/ipsb`
- * returns — IP-dependent, every field optional) into a {@link GeoResult}. Rule
- * set is equivalent to the backend's `normalizeGeoPayload`: missing/blank fields
- * become `undefined`, never fabricated, and a payload with no usable field
- * returns null.
- */
-export function normalizeRawGeoPayload(payload: unknown): GeoResult | null {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  const raw = payload as Record<string, unknown>;
-  const country = boundedGeoField(raw.country);
-  const countryCode = boundedGeoField(raw.country_code);
-  const region = boundedGeoField(raw.region);
-  const city = boundedGeoField(raw.city);
-  const isp = boundedGeoField(raw.isp);
-  const organization = boundedGeoField(raw.organization);
-  const asnOrganization = boundedGeoField(raw.asn_organization);
-  const asn = boundedGeoAsn(raw.asn);
-  const hasAny = country !== undefined || countryCode !== undefined
-    || region !== undefined || city !== undefined || isp !== undefined
-    || organization !== undefined || asnOrganization !== undefined || asn !== undefined;
-  if (!hasAny) return null;
-  return {
-    resolved: true,
-    country,
-    country_code: countryCode,
-    region,
-    city,
-    isp,
-    organization,
-    asn_organization: asnOrganization,
-    asn,
-  };
-}
-
-/**
- * Accepts EITHER response shape and returns a {@link GeoResult}:
- *  - the same-origin `/api/geo` shape is already normalized and carries the
- *    `resolved` discriminator → parsed as-is;
- *  - the third-party API returns raw provider fields (no `resolved`) → run
- *    through {@link normalizeRawGeoPayload}.
- * Returns null when nothing usable can be parsed.
- */
-export function normalizeGeoResponse(value: unknown): GeoResult | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const raw = value as Record<string, unknown>;
-  if ('resolved' in raw) return parseGeoResult(value);
-  return normalizeRawGeoPayload(value);
-}
-
-/** Injectable fetchers so the resolution flow can be exercised without the DOM. */
-export interface GeoFetchers {
-  /** Fetches the third-party API directly from the browser (cross-origin). */
-  fetchDirect: (url: string) => Promise<Response>;
-  /** Fetches our same-origin `/api/geo` fallback. */
-  fetchSameOrigin: (url: string) => Promise<Response>;
-}
-
-/** Builds the direct provider URL. IPv6 literals MUST be percent-encoded. */
-export function buildGeoDirectUrl(ip: string): string {
-  return `${GEO_DIRECT_ENDPOINT}?ip=${encodeURIComponent(ip)}`;
-}
-
-/** Builds the same-origin fallback URL. */
-export function buildGeoSameOriginUrl(ip: string): string {
-  return `${GEO_SAME_ORIGIN_ENDPOINT}?ip=${encodeURIComponent(ip)}`;
-}
-
-/** Reads a Response body as JSON, tolerating a non-JSON body (returns undefined). */
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Resolves one remote IP. Private/reserved and malformed addresses are answered
- * locally — NEITHER the direct provider NOR the same-origin fallback is
- * contacted. Otherwise the direct provider call is attempted first; on any
- * failure (reject / non-2xx / non-JSON / no usable field) the SAME IP is retried
- * once against the same-origin `/api/geo`. Returns null only when both paths
- * fail, which the caller renders as the retryable failure state.
- */
-export async function resolveGeoForIp(ip: string, fetchers: GeoFetchers): Promise<GeoResult | null> {
-  const kind = classifyIp(ip);
-  if (kind === 'private') return { resolved: false, reason: 'private' };
-  if (kind === 'invalid') return { resolved: false, reason: 'invalid' };
-
-  // Attempt 1 — the third-party API, called straight from the browser. No
-  // custom headers: a browser cannot set User-Agent anyway, and omitting every
-  // header keeps this a CORS "simple" GET (no preflight).
-  try {
-    const response = await fetchers.fetchDirect(buildGeoDirectUrl(ip));
-    if (response.ok) {
-      const direct = normalizeGeoResponse(await readJson(response));
-      if (direct && direct.resolved === true) return direct;
-    }
-  } catch {
-    // Network error / CORS rejection / parse failure — fall through to the fallback.
-  }
-
-  // Attempt 2 — our own same-origin `/api/geo`, at most once per IP. This path
-  // never loops back into the direct call.
-  try {
-    const response = await fetchers.fetchSameOrigin(buildGeoSameOriginUrl(ip));
-    if (!response.ok) return null;
-    return parseGeoResult(await readJson(response));
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -931,20 +766,14 @@ export class NetworkManager {
   }
 
   private async fetchGeo(ip: string): Promise<void> {
-    // Direct provider call first, same-origin `/api/geo` as the single fallback.
-    // `resolveGeoForIp` never throws and never sends more than one request per
-    // path, so no retry loop can form here.
-    const result = await resolveGeoForIp(ip, {
-      fetchDirect: (url) => fetch(url),
-      fetchSameOrigin: (url) => fetch(url, { headers: { Accept: 'application/json' } }),
+    // Geolocation is disabled by design: no remote IP ever leaves the
+    // browser/Worker for a third-party lookup. The location cell renders
+    // '--' for public addresses (private ones are labelled locally).
+    const kind = classifyIp(ip);
+    this.setGeoCacheEntry(ip, {
+      status: 'ok',
+      result: { resolved: false, reason: kind === 'public' ? 'disabled' : kind },
     });
-    if (result && (result.resolved === true || result.reason === 'private' || result.reason === 'invalid')) {
-      // A definitive answer (resolved, or a terminal private/invalid verdict)
-      // is cached; only retryable failures fall through to the error state.
-      this.setGeoCacheEntry(ip, { status: 'ok', result });
-    } else {
-      this.setGeoCacheEntry(ip, { status: 'error' });
-    }
     this.renderDetail();
   }
 
