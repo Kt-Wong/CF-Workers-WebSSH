@@ -1,5 +1,5 @@
 // Shared literal-IP classification — the SINGLE SOURCE OF TRUTH used by both
-// the Worker (`src/backend/geo-service.ts`) and the browser
+// the Worker and the browser
 // (`frontend/src/network-manager.ts`).
 //
 // Why this lives in one place: after the geolocation lookup moved to a
